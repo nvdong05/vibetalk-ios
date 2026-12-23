@@ -113,6 +113,21 @@ export function SettingsScreen({ settings, onChangeSettings }: Props) {
             Mở Google AI Studio để lấy API Key miễn phí
           </Text>
         </Pressable>
+
+        <View style={styles.divider} />
+
+        <Text style={styles.switchTitle}>Model AI đang dùng</Text>
+        <View style={styles.keyInputRow}>
+          <TextInput
+            style={styles.keyInput}
+            value={settings.model}
+            onChangeText={(model) => onChangeSettings({ ...settings, model })}
+            placeholder="gemini-3.5-flash-lite"
+            placeholderTextColor="#64748B"
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+        </View>
       </View>
 
       {/* Strictness / Anger sensitivity */}

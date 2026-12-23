@@ -16,7 +16,7 @@ const KEYS = {
 
 export const DEFAULT_SETTINGS: UserSettings = {
   apiKey: '',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-3.5-flash-lite',
   autoSpeak: true,
   strictness: 'balanced',
   userLevel: 'intermediate',
@@ -35,7 +35,11 @@ export async function loadSettings(): Promise<UserSettings> {
   try {
     const raw = await AsyncStorage.getItem(KEYS.SETTINGS);
     if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    if (!parsed.model || parsed.model === 'gemini-2.5-flash') {
+      parsed.model = 'gemini-3.5-flash-lite';
+    }
+    return parsed;
   } catch {
     return DEFAULT_SETTINGS;
   }

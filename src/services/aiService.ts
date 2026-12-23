@@ -455,46 +455,73 @@ export async function sendMessageToAI(
     currentParts.push({ text: userText || '' });
   }
 
-  const model = settings.model.trim() || 'gemini-2.5-flash';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const requestedModel =
+    settings.model.trim() && settings.model.trim() !== 'gemini-2.5-flash'
+      ? settings.model.trim()
+      : 'gemini-3.5-flash-lite';
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: systemInstruction }],
+  const candidateModels = Array.from(
+    new Set([
+      requestedModel,
+      'gemini-3.5-flash-lite',
+      'gemini-3-flash-preview',
+      'gemini-2.5-flash-lite',
+    ])
+  );
+
+  const payloadBody = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: systemInstruction }],
+    },
+    contents: [
+      ...recentHistory,
+      {
+        role: 'user',
+        parts: currentParts,
       },
-      contents: [
-        ...recentHistory,
-        {
-          role: 'user',
-          parts: currentParts,
-        },
-      ],
-      generationConfig: {
-        temperature: 0.9,
-        responseMimeType: 'application/json',
-      },
-    }),
+    ],
+    generationConfig: {
+      temperature: 0.9,
+      responseMimeType: 'application/json',
+    },
   });
 
-  if (!response.ok) {
-    const errBody = await response.text().catch(() => '');
-    throw new Error(
-      `Gemini API lỗi (${response.status}): ${errBody.slice(0, 180)}`
-    );
+  let lastStatus = 0;
+  let lastErrBody = '';
+
+  for (const model of candidateModels) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payloadBody,
+    });
+
+    if (response.ok) {
+      const data = await response.json();
+      const rawText: string | undefined =
+        data?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+      if (!rawText) {
+        throw new Error('AI không trả về nội dung. Vui lòng thử lại.');
+      }
+
+      return parseJsonResponse(rawText);
+    }
+
+    lastStatus = response.status;
+    lastErrBody = await response.text().catch(() => '');
+
+    // Only retry another model when the model itself is unavailable (404)
+    if (response.status !== 404) {
+      break;
+    }
   }
 
-  const data = await response.json();
-  const rawText: string | undefined =
-    data?.candidates?.[0]?.content?.parts?.[0]?.text;
-
-  if (!rawText) {
-    throw new Error('AI không trả về nội dung. Vui lòng thử lại.');
-  }
-
-  return parseJsonResponse(rawText);
+  throw new Error(
+    `Gemini API lỗi (${lastStatus}): ${lastErrBody.slice(0, 180)}`
+  );
 }
