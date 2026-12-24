@@ -1,0 +1,24 @@
+{
+  "name": "VibeTalk AI — Luyện Nói Tiếng Anh",
+  "short_name": "VibeTalk AI",
+  "description": "Trò chuyện tiếng Anh & tiếng Việt với AI có cảm xúc như người thật, sửa lỗi trực tiếp và luyện phản xạ nói trên iPhone.",
+  "start_url": "/vibetalk-ios/",
+  "scope": "/vibetalk-ios/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0B1120",
+  "theme_color": "#0F172A",
+  "icons": [
+    {
+      "src": "/vibetalk-ios/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/vibetalk-ios/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}
