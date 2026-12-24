@@ -3,9 +3,11 @@ import {
   ChatMessage,
   Mood,
   Persona,
+  SpeechSegment,
   StrictnessLevel,
   UserSettings,
 } from '../types';
+import { splitBilingualText } from './speech';
 
 interface SendMessageParams {
   persona: Persona;
@@ -29,11 +31,11 @@ const STRICTNESS_PROMPTS: Record<StrictnessLevel, string> = {
 
 const LEVEL_PROMPTS: Record<UserSettings['userLevel'], string> = {
   beginner:
-    'User level: Beginner. Use simpler English sentences and ~45% Vietnamese support so they never feel lost.',
+    'User level: Beginner. Use simpler English sentences and ~50% Vietnamese support so they never feel lost.',
   intermediate:
-    'User level: Intermediate. Use natural everyday English (~70%) mixed with lively Vietnamese (~30%) for banter and explanations.',
+    'User level: Intermediate. Use natural everyday English (~65%) mixed with lively Vietnamese (~35%) for banter and explanations.',
   advanced:
-    'User level: Advanced. Use rich natural English, idioms, and slang (~85%), with Vietnamese mostly for punchy comedic reactions and subtle nuance explanations.',
+    'User level: Advanced. Use rich natural English, idioms, and slang (~80%), with Vietnamese for punchy comedic reactions and subtle nuance explanations.',
 };
 
 function buildSystemInstruction(
@@ -58,23 +60,26 @@ CURRENT LIVE EMOTIONAL STATE:
 - ${LEVEL_PROMPTS[settings.userLevel]}
 
 CORE RULES:
-1. You can freely understand and reply in BOTH English and Vietnamese. Always encourage the user to speak English, but respond naturally if they mix Vietnamese or ask questions in Vietnamese.
-2. If the user sends audio, first transcribe accurately what they said in "userTranscript", and also gently catch pronunciation/grammar issues if audible.
-3. If the user made an English grammar, word-choice, or unnatural phrasing mistake (or used Konglish/Vietlish), fill the "correction" object with a natural native alternative and a concise, punchy Vietnamese explanation. If their English was natural or they only spoke Vietnamese to ask a question, set "correction" to null.
+1. The user may speak or type in VIETNAMESE, ENGLISH, or a MIX of both. Always understand Vietnamese fluently! Never fail or refuse when the user speaks Vietnamese—respond naturally in character, answer their Vietnamese question or translate/coach how to say it in natural English, and gently nudge them to try saying it in English too.
+2. If audio is provided, transcribe accurately what the user said (whether Vietnamese, English, or mixed) into "userTranscript".
+3. If the user made an English grammar, word-choice, or pronunciation mistake, fill the "correction" object with a natural native alternative and a concise Vietnamese explanation. If they spoke Vietnamese only (asking a question or chatting), set "correction" to null (or give a helpful English suggestion in "vocabTip").
 4. Adjust "patienceDelta" between -25 and +20:
    - Good effort / natural English / fixed a previous mistake -> +10 to +20 (mood: "happy" or "proud").
-   - Minor slip -> -5 to +5 (mood: "playful" or "neutral").
-   - Repeated basic mistake, super lazy 1-word reply, or trolling -> -15 to -25 (mood: "annoyed", or "furious" if patience - delta < 35).
-5. Always put a clean English-only (or primary English) spoken version of your reply in "spokenEnglish" (1-2 sentences max) so the iOS Text-to-Speech voice can read it out loud clearly without stumbling over Vietnamese accents.
+   - Normal Vietnamese chat or minor slip -> -5 to +5 (mood: "playful" or "neutral").
+   - Repeated basic mistake, super lazy 1-word reply, or trolling -> -15 to -25 (mood: "annoyed", or "furious" if patience + delta < 35).
+5. Break your spoken "reply" into "speechSegments", where each segment is tagged with "vi" for Vietnamese text and "en" for English text so iOS Text-to-Speech reads Vietnamese in a Vietnamese voice and English in an English voice seamlessly!
 6. Optionally provide 1 useful everyday phrase/slang in "vocabTip" when relevant (otherwise null).
 
-YOU MUST RESPOND WITH VALID JSON ONLY (no markdown fences) matching this exact schema:
+RESPOND WITH VALID JSON ONLY (no markdown fences) matching this exact structure:
 {
-  "userTranscript": "string (only if audio was provided, else empty string)",
+  "userTranscript": "string (exact Vietnamese/English transcript if audio was provided, else empty string)",
   "reply": "string (your human-like bilingual response, 1-4 sentences, expressive and fun)",
-  "spokenEnglish": "string (the English part to read aloud via TTS)",
+  "spokenEnglish": "string (short English summary or English part of reply)",
+  "speechSegments": [
+    { "text": "Vietnamese or English sentence chunk", "lang": "vi" }
+  ],
   "mood": "happy" | "playful" | "neutral" | "annoyed" | "furious" | "proud",
-  "patienceDelta": number,
+  "patienceDelta": 0,
   "correction": {
     "original": "string",
     "natural": "string",
@@ -105,6 +110,22 @@ function sanitizeMood(raw: unknown): Mood {
   return valid.includes(raw as Mood) ? (raw as Mood) : 'neutral';
 }
 
+function sanitizeSegments(raw: unknown, fallbackReply: string): SpeechSegment[] {
+  if (Array.isArray(raw)) {
+    const valid = raw
+      .filter(
+        (item): item is { text: string; lang: string } =>
+          Boolean(item) && typeof item.text === 'string' && item.text.trim().length > 0
+      )
+      .map((item) => ({
+        text: item.text.trim(),
+        lang: item.lang === 'vi' ? ('vi' as const) : ('en' as const),
+      }));
+    if (valid.length > 0) return valid;
+  }
+  return splitBilingualText(fallbackReply);
+}
+
 function parseJsonResponse(text: string): AIResponsePayload {
   const cleaned = text
     .replace(/^```json\s*/i, '')
@@ -112,55 +133,130 @@ function parseJsonResponse(text: string): AIResponsePayload {
     .replace(/\s*```$/i, '')
     .trim();
 
-  const parsed = JSON.parse(cleaned);
+  let parsed: Record<string, unknown> | null = null;
+
+  try {
+    const candidate = JSON.parse(cleaned);
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      parsed = candidate as Record<string, unknown>;
+    }
+  } catch {
+    // Try extracting the outermost JSON object if the model added extra commentary
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        const sliced = cleaned.slice(firstBrace, lastBrace + 1);
+        const candidate = JSON.parse(sliced);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate as Record<string, unknown>;
+        }
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+
+  // Graceful fallback: never crash the chat if the model returned plain text
+  if (!parsed) {
+    const fallbackText =
+      cleaned || 'Hmm, nói lại câu đó xem nào? Say that again!';
+    return {
+      reply: fallbackText,
+      spokenEnglish: fallbackText,
+      speechSegments: splitBilingualText(fallbackText),
+      mood: 'neutral',
+      patienceDelta: 0,
+      correction: null,
+      vocabTip: null,
+    };
+  }
+
+  const reply =
+    typeof parsed.reply === 'string' && parsed.reply.trim()
+      ? parsed.reply.trim()
+      : 'Hmm, say that again? Nói lại câu đó xem nào!';
+
+  const rawCorrection = parsed.correction as Record<string, unknown> | null;
+  const rawVocab = parsed.vocabTip as Record<string, unknown> | null;
+
   return {
     userTranscript:
-      typeof parsed.userTranscript === 'string'
+      typeof parsed.userTranscript === 'string' && parsed.userTranscript.trim()
         ? parsed.userTranscript.trim()
         : undefined,
-    reply:
-      typeof parsed.reply === 'string' && parsed.reply.trim()
-        ? parsed.reply.trim()
-        : 'Hmm, say that again? Nói lại câu đó xem nào!',
+    reply,
     spokenEnglish:
       typeof parsed.spokenEnglish === 'string' && parsed.spokenEnglish.trim()
         ? parsed.spokenEnglish.trim()
-        : typeof parsed.reply === 'string'
-        ? parsed.reply
-        : 'Say that again!',
+        : reply,
+    speechSegments: sanitizeSegments(parsed.speechSegments, reply),
     mood: sanitizeMood(parsed.mood),
     patienceDelta:
       typeof parsed.patienceDelta === 'number'
         ? clamp(Math.round(parsed.patienceDelta), -25, 20)
         : 0,
     correction:
-      parsed.correction &&
-      typeof parsed.correction.natural === 'string' &&
-      parsed.correction.natural.trim()
+      rawCorrection &&
+      typeof rawCorrection.natural === 'string' &&
+      rawCorrection.natural.trim()
         ? {
-            original: String(parsed.correction.original ?? ''),
-            natural: String(parsed.correction.natural),
-            explanationVi: String(parsed.correction.explanationVi ?? ''),
-            severity:
-              parsed.correction.severity === 'major' ? 'major' : 'minor',
+            original: String(rawCorrection.original ?? ''),
+            natural: String(rawCorrection.natural),
+            explanationVi: String(rawCorrection.explanationVi ?? ''),
+            severity: rawCorrection.severity === 'major' ? 'major' : 'minor',
           }
         : null,
     vocabTip:
-      parsed.vocabTip &&
-      typeof parsed.vocabTip.phrase === 'string' &&
-      parsed.vocabTip.phrase.trim()
+      rawVocab &&
+      typeof rawVocab.phrase === 'string' &&
+      rawVocab.phrase.trim()
         ? {
-            phrase: String(parsed.vocabTip.phrase),
-            meaningVi: String(parsed.vocabTip.meaningVi ?? ''),
-            example: String(parsed.vocabTip.example ?? ''),
+            phrase: String(rawVocab.phrase),
+            meaningVi: String(rawVocab.meaningVi ?? ''),
+            example: String(rawVocab.example ?? ''),
           }
         : null,
   };
 }
 
 /**
- * Smart offline/demo responder so users can immediately test the personas,
- * anger/patience engine, and bilingual corrections before adding a Gemini API key.
+ * Builds clean alternating user/model Gemini history, skipping error messages
+ * and any leading model greeting so Gemini never rejects malformed turns.
+ */
+function buildGeminiHistory(
+  history: ChatMessage[]
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  const usable = history
+    .filter((m) => !m.isError && !m.text.startsWith('⚠️') && m.text.trim().length > 0)
+    .slice(-14);
+
+  const turns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+  for (const msg of usable) {
+    const role: 'user' | 'model' = msg.role === 'user' ? 'user' : 'model';
+    if (turns.length === 0 && role === 'model') {
+      continue;
+    }
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n${msg.text}`;
+    } else {
+      turns.push({ role, parts: [{ text: msg.text }] });
+    }
+  }
+
+  // Ensure the last turn in history is 'model' so the new 'user' turn alternates cleanly
+  if (turns.length > 0 && turns[turns.length - 1].role === 'user') {
+    turns.pop();
+  }
+
+  return turns;
+}
+
+/**
+ * Smart offline/demo responder so users can immediately test personas,
+ * bilingual TTS, anger/patience engine, and corrections before adding an API key.
  */
 function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
   const { persona, userText = '', patience, mistakeStreak, settings } = params;
@@ -173,7 +269,6 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
       ? 0.7
       : 1.0;
 
-  // Common Vietnamese-learner English mistakes for realistic demo detection
   const mistakePatterns: Array<{
     regex: RegExp;
     natural: string;
@@ -183,7 +278,7 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
     {
       regex: /\byesterday\b.*\b(go|eat|buy|see|do)\b/i,
       natural:
-        "Yesterday I went to school and I was starving, so I ate a ton of rice!",
+        'Yesterday I went to school and I was starving, so I ate a ton of rice!',
       explanationVi:
         'Có "Yesterday" (quá khứ) thì động từ phải chia quá khứ: go → went, eat → ate, và thiếu "was" trước tính từ "hungry" nhé!',
       severity: 'major',
@@ -213,7 +308,7 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
       regex: /\bno\s+have\b/i,
       natural: "I don't have any / I'm out of...",
       explanationVi:
-        'Đừng dịch word-by-word từ "không có" thành "no have" nhé! Dùng "I don\'t have..." mới đúng.',
+        'Đừng dịch từng từ "không có" thành "no have" nhé! Dùng "I don\'t have..." mới đúng.',
       severity: 'major',
     },
     {
@@ -233,44 +328,32 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
   ];
 
   const matchedMistake = mistakePatterns.find((p) => p.regex.test(text));
-  const isLazy = text.length > 0 && text.split(/\s+/).length <= 2 && !/[?]/g.test(text);
+  const isLazy =
+    text.length > 0 && text.split(/\s+/).length <= 2 && !/[?]/g.test(text);
   const isMostlyVietnamese =
     /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(
       text
     ) && !/[a-z]{4,}\s+[a-z]{4,}/i.test(text);
 
   if (matchedMistake) {
-    const rawDrop = Math.round((matchedMistake.severity === 'major' ? -22 : -12) * strictMult);
+    const rawDrop = Math.round(
+      (matchedMistake.severity === 'major' ? -22 : -12) * strictMult
+    );
     const nextPatience = clamp(patience + rawDrop, 0, 100);
     const furious = nextPatience < 35 || mistakeStreak >= 2;
 
     if (furious) {
-      const furiousByPersona: Record<string, { reply: string; en: string }> = {
-        linh: {
-          reply:
-            'ÔI TRỜI ĐẤT ƠI! Are you seriously making that basic mistake AGAIN?! Tôi dạy bao nhiêu lần rồi hả?! Nhìn hộp sửa lỗi bên dưới, đọc to lại câu đúng cho tôi ngay lập tức!',
-          en: 'Oh my goodness! Are you seriously making that basic mistake again? Read the corrected sentence out loud right now!',
-        },
-        minh: {
-          reply:
-            'THÔI CHỊU ÔNG LUÔN Á! Bro, Google Translate còn không dịch phèn như thế! Fix that sentence right now before my brain explodes, okay?!',
-          en: 'Bro, fix that sentence right now before my brain explodes, okay?',
-        },
-        alex: {
-          reply:
-            'Này, bình thường mình hiền lắm nhưng câu này sai cơ bản quá rồi đấy! Stop rushing and think for 3 seconds—try saying it again properly!',
-          en: 'Stop rushing and think for three seconds. Try saying it again properly!',
-        },
-        dave: {
-          reply:
-            'UNACCEPTABLE! Nói câu này trước mặt sếp Tây là rớt phỏng vấn ngay vòng gửi xe! Look at the correction and give me a proper sentence NOW!',
-          en: 'Unacceptable! Look at the correction and give me a proper sentence right now!',
-        },
+      const furiousByPersona: Record<string, string> = {
+        linh: 'ÔI TRỜI ĐẤT ƠI! Are you seriously making that basic mistake AGAIN?! Tôi dạy bao nhiêu lần rồi hả?! Nhìn hộp sửa lỗi bên dưới, đọc to lại câu đúng cho tôi ngay lập tức!',
+        minh: 'THÔI CHỊU ÔNG LUÔN Á! Bro, Google Translate còn không dịch phèn như thế! Fix that sentence right now before my brain explodes, okay?!',
+        alex: 'Này, bình thường mình hiền lắm nhưng câu này sai cơ bản quá rồi đấy! Stop rushing and think for 3 seconds. Try saying it again properly!',
+        dave: 'UNACCEPTABLE! Nói câu này trước mặt sếp Tây là rớt phỏng vấn ngay vòng gửi xe! Look at the correction and give me a proper sentence NOW!',
       };
-      const line = furiousByPersona[persona.id] ?? furiousByPersona.linh;
+      const reply = furiousByPersona[persona.id] ?? furiousByPersona.linh;
       return {
-        reply: line.reply,
-        spokenEnglish: line.en,
+        reply,
+        spokenEnglish: reply,
+        speechSegments: splitBilingualText(reply),
         mood: 'furious',
         patienceDelta: rawDrop,
         correction: {
@@ -287,13 +370,15 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
       };
     }
 
+    const reply =
+      persona.id === 'minh'
+        ? `Haha trời ơi bro, nghe câu "${text}" là biết 100% dịch từ tiếng Việt sang rồi! Try saying it like a native, sau đó kể tiếp xem bạn làm gì?`
+        : `Khoan đã nào! Câu "${text}" bị vướng lỗi ngữ pháp cơ bản rồi đó nha. Check the fix below and try saying it naturally!`;
+
     return {
-      reply:
-        persona.id === 'minh'
-          ? `Haha trời ơi bro, nghe câu "${text}" là biết 100% dịch từ tiếng Việt sang rồi! Nói lại kiểu bản xứ xem nào, thử kể tiếp xem sau đó bạn làm gì?`
-          : `Khoan đã nào! Câu "${text}" bị vướng lỗi ngữ pháp cơ bản rồi đó nha 😤. Xem phần sửa bên dưới rồi nói lại một câu chuẩn chỉnh cho tôi nghe xem nào!`,
-      spokenEnglish:
-        'Hold on! That sentence has a basic grammar slip. Check the fix below and try saying it naturally!',
+      reply,
+      spokenEnglish: reply,
+      speechSegments: splitBilingualText(reply),
       mood: 'annoyed',
       patienceDelta: rawDrop,
       correction: {
@@ -314,13 +399,13 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
     const rawDrop = Math.round(-18 * strictMult);
     const nextPatience = clamp(patience + rawDrop, 0, 100);
     const furious = nextPatience < 35;
+    const reply = furious
+      ? `NÀY! "${text}"?! Trả lời kiểu tiết kiệm chữ thế định bao giờ mới giỏi tiếng Anh hả?! Give me a FULL sentence right now, don't be lazy!`
+      : `Ơ kìa, nhắn mỗi "${text}" cụt lủn thế thôi à? Come on, give me a full sentence! Kể thêm lý do đi xem nào!`;
     return {
-      reply: furious
-        ? `NÀY! "${text}"?! Trả lời kiểu tiết kiệm chữ thế định bao giờ mới giỏi tiếng Anh hả?! Give me a FULL sentence right now, don't be lazy!`
-        : `Ơ kìa, nhắn mỗi "${text}" cụt lủn thế thôi à? 🙄 Nói dài hơn ít nhất 1 câu hoàn chỉnh xem nào, ví dụ kể thêm lý do đi!`,
-      spokenEnglish: furious
-        ? 'Hey! Give me a full sentence right now, do not be lazy!'
-        : 'Come on, give me a full sentence! Tell me a little more.',
+      reply,
+      spokenEnglish: reply,
+      speechSegments: splitBilingualText(reply),
       mood: furious ? 'furious' : 'annoyed',
       patienceDelta: rawDrop,
       correction: null,
@@ -333,12 +418,14 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
   }
 
   if (isMostlyVietnamese) {
+    const reply =
+      persona.id === 'linh'
+        ? 'Hiểu ý bạn rồi nha! Nhưng mà đang luyện tiếng Anh đó, thử nói ý vừa rồi bằng tiếng Anh xem nào. Don\'t be shy, give it a shot!'
+        : 'Haha nghe cũng hợp lý đấy, nhưng thử chuyển câu vừa rồi sang tiếng Anh xem trình độ tới đâu nào! Give it a shot!';
     return {
-      reply:
-        persona.id === 'linh'
-          ? `Hiểu ý bạn rồi nha! Nhưng mà đang luyện tiếng Anh đó, thử nói ý vừa rồi bằng tiếng Anh xem nào—sai tôi sửa cho, không phải ngại! (Gắn Gemini API Key trong Cài đặt để nói chuyện không giới hạn mọi chủ đề nhé!)`
-          : `Haha nghe cũng hợp lý đấy, nhưng thử chuyển câu vừa rồi sang tiếng Anh xem trình độ tới đâu nào! Don't be shy, give it a shot!`,
-      spokenEnglish: "I got you! Now try saying that in English—don't be shy, give it a shot!",
+      reply,
+      spokenEnglish: reply,
+      speechSegments: splitBilingualText(reply),
       mood: 'playful',
       patienceDelta: 2,
       correction: null,
@@ -351,11 +438,12 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
   }
 
   if (lower.includes('latte') || lower.includes('coffee')) {
+    const reply =
+      "Ooh, nice order! Câu này nghe cực kỳ tự nhiên luôn á! Ở Mỹ người ta cũng hay nói 'half-sweet' thay cho 'less sugar'. Would you like anything to eat with that?";
     return {
-      reply:
-        "Ooh, nice order! 'Can I get an iced latte with less sugar, please?' nghe cực kỳ tự nhiên luôn á! Ở Mỹ người ta cũng hay nói 'half-sweet' thay cho 'less sugar'. Would you like anything to eat with that?",
-      spokenEnglish:
-        'Ooh, nice order! That sounds super natural. Would you like anything to eat with that?',
+      reply,
+      spokenEnglish: reply,
+      speechSegments: splitBilingualText(reply),
       mood: 'proud',
       patienceDelta: 15,
       correction: null,
@@ -367,13 +455,15 @@ function buildSmartDemoResponse(params: SendMessageParams): AIResponsePayload {
     };
   }
 
+  const reply =
+    persona.id === 'dave'
+      ? "Not bad at all! Câu này khá rõ ý đấy. Now tell me, what's one challenge you faced recently?"
+      : "Nice! Nghe tự nhiên hẳn ra luôn đó, tôi bắt đầu thấy ưng cái bụng rồi nha! Tell me more, what's your plan for the rest of the day?";
+
   return {
-    reply:
-      persona.id === 'dave'
-        ? "Not bad at all! Câu này khá rõ ý đấy. Now tell me—what's one challenge you faced recently and how did you handle it? (Mẹo: Gắn Gemini API Key miễn phí trong mục Cài đặt để AI chat tự do 100% mọi chủ đề!)"
-        : "Nice!! Nghe tự nhiên hẳn ra luôn đó, tôi bắt đầu thấy ưng cái bụng rồi nha 😄! Tell me more—what's your plan for the rest of the day? (Nhớ thêm Gemini API Key miễn phí trong Cài đặt để mở khóa chế độ AI thông minh không giới hạn nhé!)",
-    spokenEnglish:
-      "Nice! That sounds really natural. Tell me more—what's your plan for the rest of the day?",
+    reply,
+    spokenEnglish: reply,
+    speechSegments: splitBilingualText(reply),
     mood: 'happy',
     patienceDelta: 12,
     correction: null,
@@ -401,23 +491,23 @@ export async function sendMessageToAI(
 
   const apiKey = settings.apiKey.trim();
 
-  // If no Gemini API key yet, use the lively Smart Demo engine
   if (!apiKey) {
     if (audioBase64 && !userText) {
+      const reply =
+        'Mình đã thu âm giọng bạn rồi! Để AI nghe trực tiếp giọng nói tiếng Anh lẫn tiếng Việt của bạn, hãy vào tab Cài đặt và dán Gemini API Key miễn phí nhé!';
       return {
-        userTranscript: '(Ghi âm giọng nói — cần Gemini API Key để nghe & chấm phát âm)',
-        reply:
-          'Mình đã thu âm giọng bạn rồi! Để AI nghe trực tiếp giọng nói của bạn, chép lại lời nói và chấm phát âm/ngữ pháp chuẩn xác, bạn hãy vào tab ⚙️ Cài đặt và dán Gemini API Key (miễn phí trên Google AI Studio) nhé!',
-        spokenEnglish:
-          'I recorded your voice! Add your free Gemini API key in Settings so I can actually listen to your pronunciation.',
+        userTranscript:
+          '(Ghi âm giọng nói — cần Gemini API Key để nghe & chấm phát âm)',
+        reply,
+        spokenEnglish: reply,
+        speechSegments: splitBilingualText(reply),
         mood: 'playful',
         patienceDelta: 0,
         correction: null,
         vocabTip: null,
       };
     }
-    // Brief natural typing delay
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    await new Promise((resolve) => setTimeout(resolve, 600));
     return buildSmartDemoResponse(params);
   }
 
@@ -428,11 +518,7 @@ export async function sendMessageToAI(
     settings
   );
 
-  // Build recent conversation turns for Gemini
-  const recentHistory = history.slice(-14).map((msg) => ({
-    role: msg.role === 'user' ? 'user' : 'model',
-    parts: [{ text: msg.text }],
-  }));
+  const recentHistory = buildGeminiHistory(history);
 
   const currentParts: Array<
     | { text: string }
@@ -440,16 +526,18 @@ export async function sendMessageToAI(
   > = [];
 
   if (audioBase64) {
+    // Strip codec suffixes (e.g. "audio/mp4;codecs=mp4a.40.2" -> "audio/mp4")
+    const cleanMime = (audioMimeType || 'audio/mp4').split(';')[0].trim() || 'audio/mp4';
     currentParts.push({
       inlineData: {
-        mimeType: audioMimeType || 'audio/mp4',
+        mimeType: cleanMime,
         data: audioBase64,
       },
     });
     currentParts.push({
       text:
         userText?.trim() ||
-        'Listen to my voice message above, transcribe what I said in userTranscript, react in character according to your current patience/mood, and correct any English grammar or pronunciation mistakes.',
+        'Listen to my voice message above. I may be speaking Vietnamese, English, or a mix of both. Transcribe exactly what I said into "userTranscript", reply naturally in character (mixing Vietnamese and English), fill "speechSegments" with accurate "vi" and "en" language tags so the app speaks both languages properly, and provide a correction if I made an English mistake.',
     });
   } else {
     currentParts.push({ text: userText || '' });
@@ -503,10 +591,17 @@ export async function sendMessageToAI(
     if (response.ok) {
       const data = await response.json();
       const rawText: string | undefined =
-        data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        data?.candidates?.[0]?.content?.parts
+          ?.map((p: { text?: string }) => p.text || '')
+          .join('')
+          .trim();
 
       if (!rawText) {
-        throw new Error('AI không trả về nội dung. Vui lòng thử lại.');
+        const blockReason =
+          data?.candidates?.[0]?.finishReason ||
+          data?.promptFeedback?.blockReason ||
+          'EMPTY';
+        throw new Error(`AI không trả về nội dung (${blockReason}). Thử nói lại nhé!`);
       }
 
       return parseJsonResponse(rawText);
@@ -515,13 +610,12 @@ export async function sendMessageToAI(
     lastStatus = response.status;
     lastErrBody = await response.text().catch(() => '');
 
-    // Only retry another model when the model itself is unavailable (404)
     if (response.status !== 404) {
       break;
     }
   }
 
   throw new Error(
-    `Gemini API lỗi (${lastStatus}): ${lastErrBody.slice(0, 180)}`
+    `Gemini API lỗi (${lastStatus}): ${lastErrBody.slice(0, 220)}`
   );
 }

@@ -28,7 +28,15 @@
     },
     "web": {
       "favicon": "./assets/favicon.png",
-      "bundler": "metro"
+      "bundler": "metro",
+      "name": "VibeTalk AI",
+      "shortName": "VibeTalk AI",
+      "themeColor": "#0F172A",
+      "backgroundColor": "#0B1120",
+      "display": "standalone"
+    },
+    "experiments": {
+      "baseUrl": "/vibetalk-ios"
     },
     "plugins": [
       [

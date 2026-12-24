@@ -22,7 +22,12 @@ import {
 } from 'react-native';
 import { MOOD_META, SCENARIOS } from '../data/personas';
 import { sendMessageToAI } from '../services/aiService';
-import { speakReply, stopSpeaking, triggerMoodHaptic } from '../services/speech';
+import {
+  speakReply,
+  stopSpeaking,
+  triggerMoodHaptic,
+  unlockWebSpeech,
+} from '../services/speech';
 import {
   ChatMessage,
   Mood,
@@ -59,7 +64,12 @@ async function readAudioAsBase64(uri: string): Promise<{
   if (Platform.OS === 'web') {
     const res = await fetch(uri);
     const blob = await res.blob();
-    const mimeType = blob.type || 'audio/webm';
+    const isAppleMobile =
+      typeof navigator !== 'undefined' &&
+      /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const fallbackMime = isAppleMobile ? 'audio/mp4' : 'audio/webm';
+    const rawType = (blob.type || fallbackMime).split(';')[0].trim();
+    const mimeType = rawType || fallbackMime;
     const base64 = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onloadend = () => {
@@ -118,6 +128,7 @@ export function ChatScreen({
     if (loading) return;
 
     stopSpeaking();
+    unlockWebSpeech();
     setInput('');
     setLoading(true);
 
@@ -164,6 +175,7 @@ export function ChatScreen({
         role: 'assistant',
         text: result.reply,
         spokenEnglish: result.spokenEnglish,
+        speechSegments: result.speechSegments,
         mood: result.mood,
         correction: result.correction,
         vocabTip: result.vocabTip,
@@ -193,7 +205,7 @@ export function ChatScreen({
 
       triggerMoodHaptic(result.mood, settings.hapticsEnabled);
       if (settings.autoSpeak) {
-        speakReply(result.spokenEnglish || result.reply, persona, result.mood);
+        speakReply(result.reply, persona, result.mood, result.speechSegments);
       }
     } catch (err) {
       const msg =
@@ -203,6 +215,7 @@ export function ChatScreen({
         role: 'assistant',
         text: `⚠️ Lỗi kết nối: ${msg}\nKiểm tra lại WiFi/4G hoặc Gemini API Key trong mục Cài đặt nhé!`,
         mood: 'neutral',
+        isError: true,
         timestamp: Date.now(),
       };
       onUpdateConversation(
@@ -221,9 +234,16 @@ export function ChatScreen({
     if (loading) return;
 
     if (isRecording) {
+      unlockWebSpeech();
       try {
         setIsRecording(false);
         await audioRecorder.stop();
+        if (Platform.OS !== 'web') {
+          await setAudioModeAsync({
+            allowsRecording: false,
+            playsInSilentMode: true,
+          });
+        }
         const uri = audioRecorder.uri;
         if (!uri) {
           Alert.alert('Lỗi ghi âm', 'Không tìm thấy file âm thanh vừa ghi.');
@@ -252,10 +272,12 @@ export function ChatScreen({
         return;
       }
 
-      await setAudioModeAsync({
-        allowsRecording: true,
-        playsInSilentMode: true,
-      });
+      if (Platform.OS !== 'web') {
+        await setAudioModeAsync({
+          allowsRecording: true,
+          playsInSilentMode: true,
+        });
+      }
 
       await audioRecorder.prepareToRecordAsync();
       audioRecorder.record();
@@ -320,9 +342,10 @@ export function ChatScreen({
               <Pressable
                 onPress={() =>
                   speakReply(
-                    item.spokenEnglish || item.text,
+                    item.text,
                     persona,
-                    item.mood || 'neutral'
+                    item.mood || 'neutral',
+                    item.speechSegments
                   )
                 }
                 style={styles.speakBtn}

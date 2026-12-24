@@ -10,6 +10,11 @@ export type PersonaId = 'linh' | 'minh' | 'alex' | 'dave';
 
 export type StrictnessLevel = 'chill' | 'balanced' | 'savage';
 
+export interface SpeechSegment {
+  text: string;
+  lang: 'en' | 'vi';
+}
+
 export interface Persona {
   id: PersonaId;
   name: string;
@@ -46,10 +51,12 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
   spokenEnglish?: string;
+  speechSegments?: SpeechSegment[];
   mood?: Mood;
   correction?: Correction | null;
   vocabTip?: VocabTip | null;
   isVoice?: boolean;
+  isError?: boolean;
   timestamp: number;
 }
 
@@ -87,6 +94,7 @@ export interface AIResponsePayload {
   userTranscript?: string;
   reply: string;
   spokenEnglish: string;
+  speechSegments: SpeechSegment[];
   mood: Mood;
   patienceDelta: number;
   correction: Correction | null;
